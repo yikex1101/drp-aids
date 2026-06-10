@@ -52,33 +52,6 @@ The analysis suggests that CD4 count is strongly associated with mortality risk.
 
 The joint model connects the longitudinal CD4 process with the survival process. This is useful because CD4 measurements are repeatedly observed over time and are related to the event process.
 
-## Files
-
-* `aids.qmd`: main Quarto report
-* `README.md`: project description
-* `refs.bib`: bibliography file, if included
-* `docs/` or `_site/`: rendered website files, if generated
-* figure/output folders: generated plots and report outputs, if included
-
-## How to Render the Report
-
-To render the Quarto report locally, run:
-
-```bash
-quarto render aids.qmd
-```
-
-To publish the report to GitHub Pages, run:
-
-```bash
-quarto publish gh-pages aids.qmd
-```
-
-After publishing, the report should be available at:
-
-```text
-https://yikex1101.github.io/drp-aids/
-```
 
 ## Software
 
@@ -104,6 +77,8 @@ Directed Reading Program, Spring 2026
 
 ## References
 
-Rizopoulos, D. (2012). *Joint Models for Longitudinal and Time-to-Event Data: With Applications in R*. CRC Press.
+JM package. (2024). aids: Didanosine versus Zalcitabine in HIV Patients. R documentation. https://rdrr.io/cran/JM/man/aids.html
 
-`JM` R package documentation for the AIDS datasets.
+Mchunu, N. N., Mwambi, H. G., Rizopoulos, D., Reddy, T., & Yende-Zuma, N. (2022). Using joint models to study the association between CD4 count and the risk of death in TB/HIV data. BMC Medical Research Methodology, 22, 295. https://doi.org/10.1186/s12874-022-01775-7
+
+Rizopoulos, D. (2012). Joint Models for Longitudinal and Time-to-Event Data: With Applications in R. CRC Press.
