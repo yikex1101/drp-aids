@@ -1,0 +1,1128 @@
+---
+title: "AIDS Survival Analysis"
+format:
+  pdf:
+    pdf-engine: xelatex
+    mainfont: "Times New Roman"
+    sansfont: "Times New Roman"
+    monofont: "Times New Roman"
+    colorlinks: true
+    fig-cap-location: bottom
+    tbl-cap-location: top
+    include-in-header:
+      text: |
+        \usepackage{titling}
+        \usepackage{float}
+        \pretitle{\begin{center}\LARGE\bfseries}
+        \posttitle{\end{center}}
+        \preauthor{\begin{center}\large}
+        \postauthor{\end{center}}
+editor: visual
+author: "Blake Xu"
+bibliography: refs.bib
+# toc: true
+# toc-depth: 2
+# number-sections: true
+# colorlinks: true
+fig-cap-location: bottom
+tbl-cap-location: top
+header-includes:
+  - \usepackage{float}
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE
+)
+library(JM)
+library(survival)
+library(MASS)
+library(nlme)
+library(dplyr)
+library(tidyverse)
+library(ggplot2)
+library(gtsummary)
+library(survminer)
+library(ggpubr)
+library(nlme)
+library(splines)
+```
+
+# Introduction & Data Description
+
+## Summary
+
+AIDS is a serious infectious disease caused by human immunodeficiency virus (HIV). HIV primarily attacks the immune system by infecting and destroying CD4+ T cells, which play an important role in coordinating immune responses and protecting the body against infections. As CD4+ T-cell counts decline, patients become increasingly vulnerable to opportunistic infections and other AIDS-related complications.
+
+In this report, we analyze data from a randomized clinical trial comparing two antiretroviral drugs, didanosine (`ddI`) and zalcitabine (`ddC`), in HIV-infected patients who had failed or were intolerant of zidovudine (`AZT`) therapy. The dataset is available from the `JM` package in R [@JM_aids]. The survival outcome of interest is time to death, with patients who did not experience death during follow-up treated as censored observations. The key longitudinal biomarker is square-root transformed CD4 count, which was repeatedly measured over follow-up.
+
+The main goal of this report is to examine how treatment group, baseline clinical variables, and longitudinal CD4 measurements are associated with mortality risk. We first use descriptive summaries and Kaplan-Meier curves to compare survival patterns across patient groups. We then fit a Cox proportional hazards model to estimate adjusted associations between baseline covariates and death, and we assess whether the proportional hazards assumption is reasonable.
+
+Because CD4 count is repeatedly measured over time and reflects the patient’s changing immune status, we then fit a joint model for longitudinal CD4 measurements and time to death. In the joint model, the longitudinal submodel describes the patient-specific CD4 trajectory, while the survival submodel links mortality risk to baseline covariates and the current underlying CD4 level.
+
+Overall, the analysis suggests that CD4 is an important longitudinal biomarker for mortality risk. Lower current CD4 levels are associated with higher risk of death, and previous AIDS diagnosis or opportunistic infection is consistently associated with worse survival outcomes. The final joint model also suggests a possible treatment difference between `ddI` and `ddC`, although this treatment effect should be interpreted cautiously.
+
+# Descriptive Analysis
+
+We will first take a look at what does our dataset look like.
+
+```{r, echo = FALSE}
+aids %>%
+  head(8) %>%
+  knitr::kable(
+    booktabs = TRUE,
+    caption = "Preview of the original AIDS dataset."
+  ) %>%
+  kableExtra::kable_styling(
+    latex_options = c("hold_position", "scale_down"),
+    position = "center",
+    font_size = 7
+  )
+```
+
+
+The AIDS dataset is in long format, so each patient may appear in multiple rows because `CD4` was measured repeatedly over time. The variable `patient` identifies each individual, and `obstime` records the time of each CD4 measurement. The variable `CD4` is the square-root transformed CD4 count.
+
+The survival outcome is described by `Time` and `death`. The variable `Time` gives the total follow-up time, and `death` is the patient-level event indicator, where `death = 1` means death and `death = 0` means censoring. The variables `start` and `stop` define each observation interval for CD4 count, while `event` indicates whether death occurred at the end of that interval.
+
+The baseline covariates are `drug`, `gender`, `prevOI`, and `AZT`. The variable `drug` compares `ddC` with `ddI`, where `ddC` is zalcitabine and `ddI` is didanosine. The variable `prevOI` indicates whether the patient had a previous AIDS diagnosis. The variable `AZT` records prior AZT experience, where `intolerance` means the patient could not tolerate AZT and `failure` means AZT treatment was not effective.
+
+For the descriptive table and baseline Cox model, the data were collapsed to one row per patient. The original long-format data were kept for CD4 trajectory visualization and later longitudinal or joint modeling.
+
+\newpage
+
+
+
+
+
+
+
+
+
+```{r descriptive-table, echo=FALSE, message=FALSE, warning=FALSE}
+library(gtsummary)
+library(kableExtra)
+
+
+aids_summary <- aids %>% 
+  dplyr::select(-start, -stop) %>%
+  dplyr::group_by(patient) %>%
+  dplyr::summarise(
+    Time   = dplyr::first(Time),
+    gender = dplyr::first(gender),
+    death  = max(death),
+    drug   = dplyr::first(drug),
+    prevOI = dplyr::first(prevOI),
+    AZT    = dplyr::first(AZT),
+    event  = max(event),
+    .groups = "drop"
+  )
+
+
+
+
+
+aids_summary %>%
+  dplyr::select(-patient, -event) %>%
+  mutate(death = ifelse(death == 0, 'Censored', 'Death')) %>% 
+  gtsummary::tbl_summary(
+    by = death,
+    percent = "row",
+    label = list(
+      Time ~ "Follow-up time",
+      gender ~ "Gender",
+      drug ~ "Treatment group",
+      prevOI ~ "Previous opportunistic infection",
+      AZT ~ "AZT history"
+    ),
+    statistic = list(
+      gtsummary::all_continuous() ~ "{mean} ({sd})",
+      gtsummary::all_categorical() ~ "{n} ({p}%)"
+    ),
+    digits = list(
+      gtsummary::all_continuous() ~ 1,
+      gtsummary::all_categorical() ~ c(0, 1)
+    )
+  ) %>%
+  gtsummary::modify_header(
+    label ~ "**Characteristic**"
+  ) %>%
+  gtsummary::modify_caption(
+    "Characteristics by survival status"
+  ) %>%
+  gtsummary::as_kable_extra(
+    booktabs = TRUE,
+    caption = "Characteristics by survival status"
+  ) %>%
+  kableExtra::kable_styling(
+    latex_options = "hold_position",
+    position = "center",
+    font_size = 8
+  )
+
+
+```
+
+
+Table 2 summarizes patient characteristics by survival status. Overall, 279 patients were censored and 188 patients died during follow-up. The mean follow-up time was longer among censored patients than among patients who died, which is expected because deceased patients tend to have shorter observed survival times.
+
+Several baseline characteristics show noticeable differences between the censored and death groups. Gender appears to differ slightly by survival status: among female patients, 57.8% were censored and 42.2% died, while among male patients, 60.0% were censored and 40.0% died. This difference is relatively small. Treatment group also shows some difference: patients receiving ddC had a higher censored proportion than those receiving ddI, suggesting better observed survival in the ddC group in this sample.
+
+The most striking difference is previous opportunistic infection status. Among patients with no previous AIDS diagnosis, 82.5% were censored and only 17.5% died. In contrast, among patients with previous AIDS, only 47.9% were censored and 52.1% died. This suggests that previous opportunistic infection is strongly associated with worse survival outcomes. AZT history also appears related to survival: patients with AZT intolerance had a higher censored proportion, while patients with AZT failure had a higher death proportion.
+
+These descriptive results suggest that previous opportunistic infection, AZT history, and possibly treatment group may be important predictors of survival. However, these comparisons are unadjusted, so formal survival analysis, such as Kaplan-Meier curves, log-rank tests, and Cox proportional hazards models, is needed to assess these relationships more rigorously.
+
+```{r, echo = FALSE, fig.cap = "Observed CD4 trajectories by survival status. "}
+
+#| fig-cap: "Mean CD4 trajectory by survival outcome."
+#| fig-width: 6.5
+#| fig-height: 6.5
+
+
+
+aids_plot <- aids %>% mutate(death_status = factor(death,
+                                                   levels = c(0,1),
+                                                   labels = c('Censored', 'Death')))
+
+
+ggplot(aids_plot, aes(x = obstime, y = CD4, group = patient, color = death_status)) +
+  geom_line(alpha = 0.12, linewidth = 0.35) + 
+  geom_point(alpha = 0.18, size = 0.8) +
+  stat_summary(aes(group = death_status), fun = mean, geom = "point", size = 2)+
+  stat_summary(aes(group = death_status),fun = mean, geom = 'line', linewidth = 1.2)+
+  scale_color_manual(values = c(
+    "Censored" = "darkred",
+      "Death" = "#4E79A7"
+  ))+
+    labs(
+    title = "Observed CD4 Trajectories Over Time",
+    x = "Follow-up time",
+    y = "Squared root of CD4 count",
+    color = "Survival status"
+  ) +
+  scale_x_continuous(
+    breaks = c(0, 2, 6, 12, 18)
+  )+
+  theme_minimal(base_family = 'Times') +
+  theme(
+    plot.title = element_text(size = 11),
+    axis.title = element_text(size = 10),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    plot.caption = element_text(size = 9, hjust = 0)
+  )
+  
+
+
+
+
+```
+
+As shown in Figure 1, patients who died generally had lower observed CD4 counts throughout follow-up compared with censored patients. The average CD4 trajectory for the death group remained below that of the censored group at each recorded time point. Although individual CD4 measurements fluctuate over time, the overall difference between the two groups is relatively clear. This suggests that lower CD4 levels may be associated with higher mortality risk.
+
+\newpage
+
+
+# Kaplan-Meier Analysis
+
+To compare survival experience across patient groups, Kaplan-Meier survival curves were estimated. In survival analysis, the outcome of interest is the time until an event occurs. In this study, the event is death. Let $(T)$ denote a patient's survival time. The survival function is defined as
+
+
+$$
+S(t) = P(T > t),
+$$
+
+which represents the probability that an individual survives beyond time $t$. 
+
+A key feature of survival data is censoring. In this dataset, some patients did not die during the observed follow-up period. For these patients, the exact survival time is unknown; we only know that they survived at least until their last observed follow-up time. These observations are right-censored. Standard methods that ignore censoring may produce biased estimates of survival, so a method that accounts for censoring is needed.
+
+The Kaplan-Meier estimator is a nonparametric estimator of the survival function that accounts for right-censored observations.
+
+Suppose $(t_1 < t_2 < \cdots < t_k)$ are the distinct observed event times. At each event time $(t_j)$, let $(d_j)$ be the number of events that occur at $(t_j)$, and let $(n_j)$ be the number of individuals at risk immediately before $(t_j)$. The Kaplan-Meier estimator is
+
+
+$$
+\hat{S}(t) = \prod_{t_j \leq t} \left(1 - \frac{d_j}{n_j}\right).
+$$
+
+At each observed event time, the quantity
+
+$$
+1- \frac{d_j}{n_j}
+$$
+represents the estimated conditional probability of surviving beyond $(t_j)$, given that the individual has survived up to $(t_j)$. Therefore, the Kaplan-Meier estimator estimates overall survival beyond time $(t)$ by multiplying these conditional survival probabilities over all event times up to $(t)$.
+
+Censored individuals are included in the risk set until their censoring time, but they do not count as events. After censoring, they are no longer included in later risk sets. In this way, the Kaplan-Meier estimator uses all available follow-up information while properly accounting for incomplete survival times.
+
+Kaplan-Meier curves were used to visually compare survival patterns across treatment group, gender, previous opportunistic infection status, and AZT history. Larger separation between curves suggests greater differences in survival experience between groups. 
+
+
+To formally compare survival curves between 2 groups, the log-rank test was used. The null hypothesis is that the survival functions are equal across groups:
+
+$$
+H_0: S_1(t) = S_2(t) \quad \forall \  t.
+$$
+
+The log-rank test compares the number of observed events in one group with the number of expected events under the null hypothesis. For two groups, the test statistic can be written as
+
+$$
+X^2 = \frac{(O_1 - E_1)^2}{V_1} \sim \chi^2_1
+$$
+where
+
+$(O_1)$ = total observed number of events for group 1. 
+
+$(E_1)$ = total expected number of events in group 1 under the null hypothesis.
+
+$(V_1)$ =  total variance of $(O_1 - E_1)$.
+
+Under the null hypothesis, this statistic approximately follows a chi-square distribution with one degree of freedom.
+
+Kaplan-Meier curves were plotted for treatment group, gender, previous opportunistic infection status, and AZT history. The corresponding p-values shown in Figure 2 are from log-rank tests.
+
+
+
+
+```{r, echo = FALSE, fig.width=10, fig.height=7, fig.cap="Kaplan-Meier survival curves stratified by baseline covariates."}
+km_theme <- theme_minimal(base_family = 'Times',base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold", size = 11, hjust = 0.5),
+    axis.title = element_text(size = 9),
+    axis.text = element_text(size = 8),
+    legend.title = element_text(size = 8, face = "bold"),
+    legend.text = element_text(size = 8),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  )
+
+make_km_plot <- function(fit, data, title, legend_title, legend_labs) {
+  ggsurvplot(
+    fit,
+    data = data,
+    pval = T,
+    pval.size = 3,
+    censor = TRUE,
+    censor.shape = 124,
+    censor.size = 2,
+    palette = c("darkred", "#4E79A7"),
+    title = title,
+    xlab = "Follow-up time",
+    ylab = "Survival probability",
+    legend.title = legend_title,
+    legend.labs = legend_labs,
+    ggtheme = km_theme,
+  )$plot
+}
+
+fit_drug <- survfit(Surv(Time, death) ~ drug, data = aids_summary)
+fit_gender <- survfit(Surv(Time, death) ~ gender, data = aids_summary)
+fit_prevOI <- survfit(Surv(Time, death) ~ prevOI, data = aids_summary)
+fit_AZT <- survfit(Surv(Time, death) ~ AZT, data = aids_summary)
+
+p_drug <- make_km_plot(
+  fit_drug, aids_summary,
+  title = "Treatment Group",
+  legend_title = "Drug",
+  legend_labs = c("ddC", "ddI")
+)
+
+p_gender <- make_km_plot(
+  fit_gender, aids_summary,
+  title = "Gender",
+  legend_title = "Gender",
+  legend_labs = c("Female", "Male")
+)
+
+p_prevOI <- make_km_plot(
+  fit_prevOI, aids_summary,
+  title = "Previous Opportunistic Infection",
+  legend_title = "Previous OI",
+  legend_labs = c("No AIDS", "AIDS")
+)
+
+p_AZT <- make_km_plot(
+  fit_AZT, aids_summary,
+  title = "AZT History",
+  legend_title = "AZT",
+  legend_labs = c("Intolerance", "Failure")
+)
+
+ggarrange(
+  p_drug, p_gender,
+  p_prevOI, p_AZT,
+  ncol = 2,
+  nrow = 2
+)
+```
+
+
+Figure 2 presents Kaplan-Meier survival curves stratified by treatment group, gender, previous opportunistic infection status, and AZT history. The survival curves for previous opportunistic infection and AZT history show clear separation over time. In particular, patients $\textbf{with}$ previous AIDS diagnosis have substantially $\textbf{lower}$ survival probabilities than patients with no previous AIDS diagnosis. Similarly, patients $\textbf{with}$ AZT failure have $\textbf{lower}$ survival probabilities than patients with AZT intolerance. The log-rank test p-values for both variables are below 0.05, suggesting statistically significant differences in survival distributions across these groups. These findings are consistent with the descriptive results in Table 1, where previous opportunistic infection and AZT failure were associated with higher proportions of death.
+
+In contrast, the survival curves for treatment group and gender show much weaker separation. The log-rank p-values for treatment group and gender are 0.15 and 0.49, respectively, so there is not strong evidence of a difference in survival between drug groups or gender groups based on the unadjusted Kaplan-Meier analysis.
+
+The shapes of some curves also suggest that the proportional hazards assumption should be checked formally. For example, the treatment-group curves appear close together for much of the follow-up period and may change separation over time. The gender curves also show changing separation, with female and male survival probabilities becoming closer later in follow-up. However, Kaplan-Meier curves alone cannot confirm whether the proportional hazards assumption holds. Therefore, formal diagnostic tools, such as Schoenfeld residual tests, are needed before relying on a Cox proportional hazards model.
+
+These unadjusted Kaplan-Meier results motivate fitting a Cox proportional hazards model to estimate the association between each covariate and survival while adjusting for the other baseline variables.
+
+
+# Cox Proportional Hazards
+
+
+The Kaplan-Meier curves and log-rank tests provide unadjusted comparison of survival across groups. However, these methods only examine one covariate at a time and do not adjust for other patient characteristics. To examine the association bewteen baseline covariates and mortality rate while controlling for other covariates, a Cox proportional hazard model was fitted. 
+
+$$
+h_i(t) = \lim_{\Delta t \to 0}
+\frac{P(t \leq T_i < t + \Delta t \mid T_i \geq t)}{\Delta t},
+$$
+which represents the instantaneous risk of death at time $(t)$, given that the patient has survived up to time $(t)$.
+
+The Cox proportional hazard model can be written as 
+
+$$
+h_i(t \mid X_i) = h_0(t)\exp(\beta^T X_i),
+$$
+
+Where
+
+$h_i$ = the hazard of a patient $(i)$.
+
+$h_0$ = the unspecified baseline hazard function. 
+
+$X_i$ = a vector of covariates of patient $(i)$.
+
+$\beta$ = a vector of regression coefficients.
+
+
+
+## PH diagnostics
+
+The Cox proportional hazards model assumes that, after controlling for other covariates, the ratio of the hazards between two individuals remains constant over time. In other words, after controlling for the other variables in the model, the relative hazard comparing two groups should not systematically change as follow-up time increases. If this assumption is violated, then a single constant hazard ratio may not adequately describe the covariate effect.
+
+To illustrate, for two patients with covariate vectors $(X_i)$ and $(X_k)$, the hazard ratio is
+
+$$
+\frac{h(t | X_i)}{h(t|X_k)} = \exp{\beta^T(X_i - X_k)}.
+$$
+
+Because the baseline hazard $(h_0(t))$ cancels out, this hazard ratio does not depend on time $(t)$. In other words, the Cox model allows the baseline hazard to vary over time, but it assumes that the relative effect of a covariate is constant over time. This assumption will be assessed using Schoenfeld residual diagnostics.
+
+
+Schoenfeld residuals are calculated at observed event times and can be used to examine whether covariate effects vary over time. In R, this diagnostic was performed using the $\texttt{cox.zph()}$ function, which tests whether the scaled Schoenfeld residuals are associated with time. A non-significant p-value suggests no strong evidence against the proportional hazards assumption, while a significant p-value suggests that the effect of that covariate may change over time.
+
+The diagnostic test was applied to the Cox model:
+
+$$
+h_i(t \mid X_i) =
+h_0(t)
+\exp\left(
+\beta_0 + 
+\beta_1 \text{drug}_i + 
+\beta_2 \text{gender}_i + 
+\beta_3 \text{prevOI}_i+
+\beta_4 \text{AZT}_i
+\right).
+$$
+
+
+For each covariate, the null hypothesis is that the corresponding coefficient is constant over time:
+
+
+$$
+H_0: \beta_j(t) = \beta_j.
+$$
+
+
+Table 3 reports the Schoenfeld residual test results for each covariate and for the global model. Large p-values indicate no strong evidence against the proportional hazards assumption.
+
+```{r, echo = FALSE,  }
+
+cox_fit <- coxph(Surv(Time, death) ~ drug + gender + prevOI + AZT,
+                 data = aids_summary,
+                 x = TRUE)
+ph_test <- cox.zph(cox_fit)
+
+ph_table <- as.data.frame(ph_test$table) %>% 
+  rownames_to_column('Covariate') %>%
+  mutate(chisq = round(chisq, 3), 
+         p =round(p, 3) ) %>% 
+  arrange(p)
+  
+
+knitr::kable(
+  ph_table,
+  booktabs = TRUE,
+  caption = "Schoenfeld residual test for the proportional hazards assumption."
+) %>%
+  kableExtra::kable_styling(
+    latex_options = "hold_position",
+    position = "center",
+    font_size = 10
+  )
+
+```
+
+
+
+
+As shown in Table 3, all covariate-specific p-values are greater than 0.05, and the global test is also not significant. Therefore, there is no strong evidence against the proportional hazards assumption for this Cox model.
+
+
+## Baseline Cox Model 
+
+
+
+Therefore, we fit a baseline Cox proportional hazards model including treatment group, gender, previous opportunistic infection status, and AZT history as baseline covariates. The model is
+
+
+$$
+h_i(t|X_i) = h_0(t)\exp(\beta_0 + \beta_1 \text{drug}_i + \beta_2\text{gender}_i + \beta_3\text{prevOI}_i+ \beta_4\text{AZT}_i)
+$$
+
+
+where $h_i(t \mid X_i)$ is the hazard for patient $i$, $h_0$ is the baseline hazard, and the exponentiated coefficients are interpreted as adjusted hazard ratios. Each hazard ratio represents the association between one covariate and risk while holding the other covariates constant.
+
+
+
+
+
+
+```{r, echo=FALSE, fig.cap = 'Adjusted hazard ratios from the baseline Cox PH model.'}
+cox_fit <- coxph(
+  Surv(Time, death) ~ drug + gender + prevOI + AZT,
+  data = aids_summary,
+  x = TRUE
+)
+
+# Extract likelihood ratio test p-value
+lrt_p <- summary(cox_fit)$logtest["pvalue"]
+
+lrt_label <- paste0(
+  "Overall likelihood ratio test: p = ",
+  format.pval(lrt_p, digits = 3, eps = 0.001)
+)
+
+cox_plot_data <- broom::tidy(
+  cox_fit,
+  exponentiate = TRUE,
+  conf.int = TRUE
+) %>% 
+  dplyr::mutate(
+    term = dplyr::recode(
+      term, 
+      "drugddI" = "ddI vs. ddC",
+      "gendermale" = "Male vs. Female",
+      "prevOIAIDS" = "Prev AIDS vs. No Prev AIDS",
+      "AZTfailure" = "AZT failure vs. AZT intolerance"
+    ),
+    hr_label = sprintf("%.2f", estimate),
+    term = factor(
+      term,
+      levels = rev(c(
+        "ddI vs. ddC",
+        "Male vs. Female",
+        "Prev AIDS vs. No Prev AIDS",
+        "AZT failure vs. AZT intolerance"
+      ))
+    )
+  )
+
+ggplot(cox_plot_data, aes(x = estimate, y = term)) +
+  geom_vline(
+    xintercept = 1,
+    linetype = "dashed",
+    linewidth = 0.6
+  ) +
+  geom_errorbarh(
+    aes(xmin = conf.low, xmax = conf.high),
+    height = 0.18,
+    linewidth = 0.7
+  ) +
+  geom_point(size = 2.8) +
+  geom_text(
+    aes(label = hr_label),
+    nudge_y = 0.20,
+    size = 3.2
+  ) +
+  scale_x_log10(
+    breaks = c(0.5, 1, 2, 3, 5),
+    limits = c(0.4, 6)
+  ) +
+  labs(
+    title = "Adjusted Hazard Ratios",
+    subtitle = paste(
+      "Right-side group is the reference. HR > 1 means left group has higher hazard.",
+      lrt_label,
+      sep = "\n"
+    ),
+    x = "Hazard ratio, log scale",
+    y = NULL
+  ) +
+  theme_minimal(base_family = "Times", base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5, size = 13),
+    plot.subtitle = element_text(hjust = 0.5, size = 9),
+    axis.title.x = element_text(face = "bold", size = 11),
+    axis.text.y = element_text(size = 9),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank()
+  )
+
+
+
+```
+
+
+Figure 3 presents the adjusted hazard ratios from the baseline Cox proportional hazards model. The most notable result is previous opportunistic infection status. Patients with previous AIDS diagnosis had an estimated hazard ratio of 3.64 compared with patients with no previous AIDS diagnosis, holding treatment group, gender, and AZT history constant. This means that the estimated death hazard for patients with previous AIDS diagnosis was about 3.64 times the hazard for patients without previous AIDS diagnosis. The confidence interval does not include 1, indicating that this association is statistically significant.
+
+The estimated hazard ratio for males compared with females was 0.71, suggesting that males had a lower estimated death hazard than females after adjustment. However, the confidence interval includes 1, so this difference is not statistically significant. Similarly, patients receiving didanosine had an estimated hazard ratio of 1.24 compared with patients receiving zalcitabine, and patients with AZT failure had an estimated hazard ratio of 1.17 compared with patients with AZT intolerance. Both confidence intervals include 1, suggesting that these covariates are not statistically significant predictors of mortality in the adjusted Cox model.
+
+Overall, the Cox model supports the findings from the Kaplan-Meier analysis: previous opportunistic infection status is the strongest baseline predictor of mortality in this dataset. Although treatment group, gender, and AZT history show some differences in point estimates, their confidence intervals include 1, so there is not strong evidence that they are independently associated with death hazard after adjustment.
+
+
+
+
+# Joint Modeling 
+
+In the baseline survival analysis, we modeled the time-to-death outcome using baseline covariates such as treatment group, gender, previous opportunistic infection, and AZT history. However, CD4 count is an important biomarker of immune function and is strongly related to disease progression in HIV/AIDS studies. Therefore, instead of only using baseline covariates, we would like to incorporate the longitudinal CD4 information into the survival model to study whether changes in CD4 over follow-up are associated with mortality risk.
+
+A natural first approach would be to include CD4 count directly as a time-varying covariate in a Cox proportional hazards model. However, this approach has several limitations. First, CD4 count is an endogenous time-dependent biomarker, meaning that it is part of the disease process itself and is related to the patient’s underlying health status. Patients with worse disease progression may tend to have lower CD4 counts and higher risk of death. Therefore, CD4 is not an external covariate like gender or treatment assignment. Second, observed CD4 measurements are subject to measurement error, so the recorded CD4 value may not exactly represent the patient’s true underlying immune status. Third, CD4 is only observed at scheduled visit times rather than continuously over follow-up. If CD4 is directly used as a time-varying covariate, the usual approach often carries the last observed value forward between two visits, implicitly assuming that CD4 remains constant between $(t_1)$ and $(t_2)$. This may be unrealistic because CD4 evolves dynamically over time.
+
+To address these limitations, we treat the observed CD4 measurements as noisy observations of an underlying, subject-specific CD4 process that evolves continuously over time. Rather than using the recorded CD4 values as a patient's true immune status, we model each individual's latent CD4 trajectory and examine how it relates to the risk of death. This motivates the use of a joint model for longitudinal and survival data, which simultaneously models repeated CD4 measurements and time to death through shared subject-specific information. In doing so, it accounts for measurement error, irregular observation times, within-subject correlation, and the endogenous relationship between CD4 evolution and mortality risk.
+
+
+We begin with the standard current value association structure. Let $y_i(t)$ denote the observed CD4 count for subject $(i)$ at time $(t).$ The longitudinal submodel is written as
+
+$$
+y_i(t)=m_i(t)+\varepsilon_i(t),
+$$
+
+where 
+
+$m_i$ = True CD4 count trajectory for subject $(i)$.
+
+$\epsilon_i$ = Measurement error. 
+
+
+The true CD4 trajectory is modeled using a mixed-effects model,
+
+$$
+m_i(t)=x_i^\top(t)\beta+z_i^\top(t)b_i,
+$$
+where 
+
+$x_i$ = fixed-effects covariates effect describing the population-average CD4 trajectory. 
+
+$\beta$  = corresponding fixed-effect coefficient vector.
+
+$z_i$ = covariates for the random-effects structure. 
+
+$b_i$ = subject-specific random effect.
+
+
+Usually, we assume
+
+$$
+b_i\sim N(0,D), \qquad \varepsilon_i(t)\sim N(0,\sigma^2).
+$$
+The survival submodel links this underlying CD4 trajectory to the hazard of death. Under the current value association structure, the hazard for subject $(i)$ at time $(t)$ is
+
+$$
+h_i(t)= h_0(t)\exp(\gamma^\top w_i + \alpha m_i(t))
+$$
+
+$h_0$ = baseline hazard function.
+
+$w_i$ = A vector of baseline covariates.
+
+$\gamma$ = corresponding regression coefficients.
+
+$\alpha$ = association between current CD4 level and the risk of death. 
+
+The parameter $\alpha$ is the key parameter connecting the CD4 trajectory and survival processes. To illustrate, if $\alpha <0$, then higher CD4 levels are associated with lower hazard(risk of death). If $\alpha >0$, then higher CD4 levels are associated with higher hazard. Therefore, the current value joint model directly addresses whether a patient’s current immune status, represented by the latent trajectory $m_i$, is associated with mortality risk
+
+
+## Modeling the Baseline Hazard Function
+
+After introducing the current value joint model, we next specify how the baseline hazard function $h_0(t)$ is modeled. In a standard Cox proportional hazards model, the baseline hazard is often left unspecified because the regression coefficients can be estimated through the partial likelihood. 
+
+However, as discussed by @Rizopoulos2012, leaving the baseline hazard completely unspecified in a joint model may lead to underestimated standard errors. To avoid this issue, the baseline hazard can be modeled using a flexible parametric form. One common approach is to approximate the logarithm of the baseline hazard using spline basis functions @Rizopoulos2012. This allows the baseline risk of death to vary smoothly over time.
+
+In this report, we model the logarithm of the baseline hazard using cubic splines. Specifically, we write
+
+$$
+\log h_0(t)
+=
+\sum_{q=1}^{Q}\eta_q B_q(t,g),
+$$
+
+
+where
+
+$B_q$ = $q_{th}$ cubic spline basis function.
+
+$\eta_q$ = corresponding coefficient of basis function.
+
+$Q$ = number of knots + 4.
+
+$g$ = degree of basis function.
+
+Equivalently, the baseline hazard function can be written as the following
+
+$$
+h_0(t)
+=
+\exp\left(
+\sum_{q=1}^{Q}\eta_q B_q(t)
+\right).
+$$
+
+We will select the number of knots by comparing candidate models, with 1, 2, and 3 knots. 
+
+\newpage
+```{r, echo = FALSE}
+lme.aids <- lme(CD4 ~ obstime ,
+                random = ~ obstime | patient, data = aids)
+
+cox.aids <- coxph(Surv(Time, death) ~ drug + gender + prevOI + AZT, 
+                  data = aids_summary,
+                  x = TRUE)
+# 
+# jm_kn1 <- jointModel(lme.aids,
+#                      cox.aids,
+#                      timeVar = 'obstime',
+#                      method = "spline-PH-GH",
+#                      control = list(
+#                        lng.in.kn = 1,
+#                        ord = 4
+#                      ))
+# 
+# jm_kn2 <- jointModel(lme.aids,
+#                      cox.aids,
+#                      timeVar = 'obstime',
+#                      method = "spline-PH-GH",
+#                      control = list(
+#                        lng.in.kn = 2,
+#                        ord = 4
+#                      ))
+# 
+# jm_kn3 <- jointModel(lme.aids,
+#                      cox.aids,
+#                      timeVar = 'obstime',
+#                      method = "spline-PH-GH",
+#                      control = list(
+#                        lng.in.kn = 3,
+#                        ord = 4
+#                      ))
+# 
+# 
+# saveRDS(model_compare, "model_compare.rds")
+
+model_compare <- readRDS("model_compare.rds")
+
+model_compare %>%
+  kable(
+    caption = "Comparison of Baseline Hazard Spline Specifications",
+    digits = 3,
+    col.names = c("Baseline Hazard", "Log-Likelihood", "AIC", "BIC"),
+    align = c("l", "r", "r", "r")
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    position = "center"
+  ) %>%
+  row_spec(1, bold = TRUE)
+```
+
+
+
+Table 4 compares cubic spline for the log baseline hazard with 1, 2, and 3 knots. Both AIC and BIC selected the model with 1 knot. Since the differences in AIC were small and the 1-knot model was the most parsimonious, we used the cubic spline with 1 knot to model the baseline hazard function. 
+
+
+## Choosing Mixed-Effects Model
+
+Before fitting the joint model, we first examine the longitudinal trajectory of CD4 over time. Inspired by the idea used by @mchunu2022joint, who plotted randomly selected individual CD4 profiles to assess whether the CD4 trajectory appeared linear or nonlinear, we randomly select 12 patients and plot their individual CD4 trajectories over time. This visual check helps motivate whether a simple linear mixed-effects model is sufficient or whether a more flexible spline-based mixed-effects model should be considered. If many patients show curved or irregular patterns, then a spline-based mixed-effects model may be more appropriate than a simple linear time model.
+
+
+
+```{r, echo = FALSE, fig.cap = 'Observe Individual Trajectories of CD4 Count'}
+set.seed(424)
+
+patient_index <- sample(unique(aids$patient), 12 )
+
+aids_10 <-  aids %>% filter(patient %in% patient_index)
+
+ggplot(aids_10, aes(x = obstime, y = CD4, group = patient)) + 
+  geom_point(size = 0.9, alpha = 0.8)+
+  geom_line(linewidth = 0.7, alpha = 0.8)+
+  facet_wrap(~ patient)+ labs(x = 'Time', y = 'Squared Root of CD4 Count') +
+  theme_bw()+
+  scale_x_continuous(
+    breaks = c(0, 2, 6, 12, 18)
+  )+
+  theme( plot.title = element_text(hjust = 0.5, face = "bold"), strip.text = element_text(face = "bold"), panel.grid.minor = element_blank() )
+  
+```
+
+
+Although some individual trajectories appear to show nonlinear patterns, each patient has only a small number of observed CD4 measurements, with at most four repeated observations. Therefore, the observed profiles are not sufficient to strongly conclude that the underlying square root CD4 trajectory is nonlinear.
+
+Thus, we will fit and compare several candidate mixed-effects models for the longitudinal submodel.These candidate models are compared using AIC, BIC, and deviance. Specifically, we consider a linear mixed-effects model and natural cubic spline models with 1, 2 knots. These candidate models are compared using AIC, BIC, and deviance. We only consider 2 knots because we only have 4 observe time points. 
+
+```{r, echo = FALSE}
+
+
+knot_1 <- as.numeric(quantile(aids$obstime, probs = 0.50))
+knot_2 <- as.numeric(quantile(aids$obstime, probs = c(1/3, 2/3)))
+
+
+
+lme_linear <- lme(CD4 ~ obstime, 
+                random = ~ obstime | patient,
+                data = aids,
+                method = 'ML',
+                control = lmeControl(opt = "optim"))
+
+
+lme_n1 <- lme(CD4 ~ ns(obstime, knots = 2), 
+                random = ~ obstime | patient,
+                data = aids,
+                method = 'ML',
+                control = lmeControl(opt = "optim"))
+
+lme_n2 <- lme(CD4 ~ ns(obstime, knots = c(2,6)), 
+                random = ~ obstime | patient,
+                data = aids,
+                method = 'ML',
+                control = lmeControl(opt = "optim"))
+
+
+
+model_compare <- tibble::tibble(
+  Model = c(
+    "Linear",
+    "Natural cubic spline: 1 knot",
+    "Natural cubic spline: 2 knots"
+  ),
+  AIC = c(
+    AIC(lme_linear),
+    AIC(lme_n1),
+    AIC(lme_n2)
+  ),
+  BIC = c(
+    BIC(lme_linear),
+    BIC(lme_n1),
+    BIC(lme_n2)
+  ),
+  Deviance = c(
+    -2 * as.numeric(logLik(lme_linear)),
+    -2 * as.numeric(logLik(lme_n1)),
+    -2 * as.numeric(logLik(lme_n2))
+  )
+)
+
+model_compare %>%
+  kable(
+    format = "latex",
+    booktabs = TRUE,
+    caption = "Comparison of Candidate Longtitude Mixed-Effects Models",
+    digits = 3,
+    align = c("l", "c", "c", "c")
+  ) %>%
+  kable_styling(
+    latex_options = c("hold_position"),
+    full_width = FALSE,
+    position = "center"
+  ) %>% 
+  row_spec(1, bold = TRUE)
+
+```
+
+
+
+Table 4 compares the candidate longitudinal mixed-effects models using AIC, BIC, and deviance. The natural cubic spline model with two internal knots has the smallest AIC and deviance, while the linear time model has the smallest BIC. However, the differences in AIC and deviance are small, suggesting that the more flexible spline model does not substantially improve model fit. In addition, because each patient has only a small number of observed CD4 measurements, a highly flexible spline trajectory may not be well supported by the data. Therefore, we select the linear mixed-effects model with a linear effect of time as the longitudinal submodel for the joint model.
+
+
+
+Therefore, we choose the linear mixed-effects model as the longitudinal submodel. In addition, we model the log baseline hazard using a cubic B-spline with 1 internal knot. The final joint model is specified as follows.
+
+Let $Y_{ij}$ denote the observed square root CD4 count for patient $i$ at observation time $t_{ij}$. The longitudinal submodel is
+
+$$
+Y_{ij} = m_i(t_{ij}) + \varepsilon_{ij},
+$$
+
+where the true underlying square root CD4 trajectory is modeled as
+
+$$
+m_i(t_{ij}) =
+\beta_0 + \beta_1 t_{ij} + b_{0i} + b_{1i}t_{ij}.
+$$
+
+Here, $\beta_0$ and $\beta_1$ represent the population-level intercept and time slope, while $b_{0i}$ and $b_{1i}$ represent the patient-specific random intercept and random slope. We assume
+
+
+$$
+\varepsilon_{ij} \sim N(0, \sigma^2),
+\qquad
+\begin{pmatrix}
+b_{0i} \
+b_{1i}
+\end{pmatrix}
+\sim N
+\left[
+\begin{pmatrix}
+0 \\
+0
+\end{pmatrix},
+D
+\right].
+$$
+
+The survival submodel links the hazard of death to both baseline covariates and the current value of the underlying CD4 trajectory:
+
+
+$$
+h_i(t \mid w_i, m_i(t))
+=
+h_0(t)
+\exp
+\left(
+\gamma^\top w_i
++
+\alpha m_i(t)
+\right),
+$$
+where
+
+$$
+w_i =
+\left(
+\texttt{drug}_i,
+\texttt{gender}_i,
+\texttt{prevOI}_i,
+\texttt{AZT}_i
+\right)^\top.
+$$
+
+
+The baseline hazard is modeled flexibly using a cubic B-spline with 1 internal knot:
+
+$$
+h_0(t) = 
+\exp
+\left(
+\sum_{q=1}^{5}
+\eta_q B_q(t, 3)
+\right).
+$$
+
+Here, $B_q(t)$ is the $q$th cubic B-spline basis function for time, and $\eta_q$ is its corresponding coefficient. 
+
+
+
+## Fitting Final Joint Model
+
+
+We will now fit our final model as shown above in R.
+
+```{r, echo = FALSE}
+# jm_final <- jointModel(lme_linear,
+#                      cox.aids,
+#                      timeVar = 'obstime',
+#                      method = "spline-PH-GH",
+#                      control = list(
+#                        lng.in.kn = 1,
+#                        ord = 4
+#                      ))
+# 
+# jm_sum <- summary(jm_final)
+
+
+
+# long_table <- as.data.frame(jm_sum$`CoefTable-Long`) %>% 
+#   rownames_to_column('Parameter') %>% 
+#   mutate(
+#     Value = round(Value, 3),
+#     Std.Err = round(Std.Err, 3),
+#     `z-value` = round(`z-value`, 3),
+#     `p-value` = ifelse(
+#       `p-value` < 0.001,
+#       "<0.001",
+#       as.character(round(`p-value`, 3))
+#     )
+#   )
+# 
+# saveRDS(long_table, "long_table.rds")
+
+# long_table <- readRDS("long_table.rds")
+
+
+# long_table %>%
+#   kable(
+#     format = "latex",
+#     booktabs = TRUE,
+#     caption = "Longitudinal Submodel Estimates from the Final Joint Model",
+#     align = c("l", "c", "c", "c", "c")
+#   ) %>%
+#   kable_styling(
+#     latex_options = c("hold_position"),
+#     full_width = FALSE,
+#     position = "center"
+#   )
+
+```
+
+
+```{r, echo = FALSE}
+
+# event_table <- as.data.frame(jm_sum[["CoefTable-Event"]]) %>%
+#   rownames_to_column("Parameter") %>%
+#   mutate(
+#     HR = exp(Value),
+#     Lower95 = exp(Value - 1.96 * Std.Err),
+#     Upper95 = exp(Value + 1.96 * Std.Err),
+#     Value = round(Value, 3),
+#     Std.Err = round(Std.Err, 3),
+#     HR = round(HR, 3),
+#     Lower95 = round(Lower95, 3),
+#     Upper95 = round(Upper95, 3),
+#     `z-value` = round(`z-value`, 3),
+#     `p-value` = ifelse(
+#       `p-value` < 0.001,
+#       "<0.001",
+#       as.character(round(`p-value`, 3))
+#     )
+#   ) %>%
+#   dplyr::select(
+#     Parameter,
+#     Estimate = Value,
+#     `Std. Error` = Std.Err,
+#     `Hazard Ratio` = HR,
+#     `Lower 95% CI` = Lower95,
+#     `Upper 95% CI` = Upper95,
+#     `p-value`
+#   )
+# 
+# saveRDS(event_table, "event_table.rds")
+
+event_table <- readRDS("event_table.rds")
+
+event_table %>%
+  kable(
+    format = "latex",
+    booktabs = TRUE,
+    caption = "Survival Submodel Estimates from the Final Joint Model",
+    align = c("l", "c", "c", "c", "c", "c", "c")
+  ) %>%
+  kable_styling(
+    latex_options = c("hold_position"),
+    full_width = FALSE,
+    position = "center"
+  )
+
+
+```
+
+
+
+
+
+```{r, echo=FALSE, fig.cap="Adjusted hazard ratios from the final joint model."}
+
+event_plot_data <- event_table[1:5, ] %>% 
+  mutate(
+    Parameter = recode(
+      Parameter, 
+      "drugddI" = "ddI vs. ddC",
+      "gendermale" = "Male vs. Female",
+      "prevOIAIDS" = "Prev AIDS vs. No Prev AIDS",
+      "AZTfailure" = "AZT failure vs. AZT intolerance",
+      "Assoct" = "Current sqrt CD4"
+    ),
+    hr_label = sprintf("%.2f", HR)
+  )
+
+
+ggplot(event_plot_data, aes(x = HR, y = Parameter)) +
+  geom_vline(
+    xintercept = 1,
+    linetype = "dashed",
+    linewidth = 0.6
+  ) +
+  geom_errorbarh(
+    aes(xmin = Lower95, xmax = Upper95),
+    height = 0.18,
+    linewidth = 0.7
+  ) +
+  geom_point(size = 2) +
+  geom_text(
+    aes(label = hr_label),
+    nudge_y = 0.20,
+    size = 3.2
+  ) +
+  scale_x_log10(
+    breaks = c(0.5, 0.75, 1, 1.5, 2, 3),
+    limits = c(0.4, 3.5)
+  ) +
+  labs(
+    title = "Adjusted HR from the Final Joint Model",
+    subtitle = "Right-side group is the reference. HR > 1 means left group has higher hazard.",
+    x = "Hazard ratio, log scale",
+    y = NULL
+  ) +
+  theme_minimal(base_family = "Times", base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5, size = 13),
+    plot.subtitle = element_text(hjust = 0.5, size = 9),
+    axis.title.x = element_text(face = "bold", size = 11),
+    axis.text.y = element_text(size = 9),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank()
+  )
+
+```
+
+
+The final joint model shows that current `sqrt CD4` is strongly associated with the hazard of death. The association parameter is negative, with $\alpha = -0.255$, corresponding to a hazard ratio of $HR = 0.775$. This means that, holding other covariates constant, a one-unit increase in current `sqrt CD4` is associated with approximately a 22.5% reduction in the hazard of death. This effect is statistically significant with $p < 0.001$.
+
+After adjusting for current `sqrt CD4` and other baseline covariates, treatment with `ddI`, didanosine, is associated with a higher hazard of death compared with `ddC`, zalcitabine. The estimated hazard ratio is $HR = 1.393$, meaning that patients in the `ddI` group have about 1.39 times the hazard of death compared with patients in the `ddC` group. This effect is statistically significant with $p = 0.03$.
+
+Previous AIDS diagnosis or opportunistic infection remains an important risk factor. Patients with previous AIDS diagnosis have about 1.86 times the hazard of death compared with those without previous AIDS diagnosis, with $HR = 1.861$ and $p = 0.01$. This result is consistent with the baseline survival model.
+
+In contrast, `gender` and `AZT` status are not statistically significant in the final joint model. The estimated hazard ratios are $HR = 0.708$ for males compared with females and $HR = 1.141$ for AZT failure compared with AZT intolerance, but both confidence intervals include 1.
+
+Overall, the final joint model suggests that lower current CD4 level is strongly associated with increased mortality risk. In addition, previous AIDS diagnosis and treatment with didanosine are associated with higher hazard of death, while gender and AZT status do not show clear evidence of association after adjustment.
+
+
+
+
+
+# Discussion & Limitations
+
+The final joint model suggests that CD4 is a highly informative longitudinal biomarker for mortality risk in patients with HIV/AIDS. This finding is clinically reasonable because CD4 reflects immune system function and HIV disease progression. By incorporating repeated CD4 measurements, the joint model provides a more complete picture than the baseline Cox model, which only uses baseline covariates.
+
+Previous AIDS diagnosis or opportunistic infection also remains an important risk factor across the analysis. This result is consistent with the descriptive summaries, Kaplan-Meier curves, baseline Cox model, and final joint model. Therefore, previous opportunistic infection appears to be a stable predictor of worse survival outcomes in this dataset.
+
+The treatment effect should be interpreted with caution. Although the final joint model suggests that didanosine may be associated with higher mortality risk than zalcitabine, the evidence is not extremely strong. The p-value is close to 0.05, so this result should not be overinterpreted as definitive evidence that the two treatments have meaningfully different effects on survival. Instead, it suggests a possible treatment difference that would require further investigation.
+
+One important limitation is the limited number of CD4 observation times. CD4 was only measured at a few scheduled visits, such as baseline, 2, 6, 12, and 18 months. Because many patients have only a small number of repeated measurements, the estimated individual CD4 trajectories may not fully capture the true underlying CD4 process. This could make the estimated association between current CD4 and mortality less precise.
+
+Another limitation is the choice of a linear mixed-effects model for the longitudinal CD4 process. This choice is reasonable because the CD4 measurements are sparse, but it may still be too simple for patients whose CD4 trajectories change nonlinearly over time. More flexible longitudinal models could be considered, but they may not be well supported by the limited number of observations per patient.
+
+Moreover, this report only considered the current value association structure in the final joint model. Under this structure, the hazard of death is linked to the patient’s current underlying sqrt CD4 level. However, other association structures may also be clinically meaningful. For example, a cumulative effects structure links the hazard of death to the accumulated CD4 history over time, rather than only the current CD4 value. [@mchunu2022joint] mention that the cumulative effects parameterization has been shown to increase the statistical power of the analysis. 
+
+In our dataset, CD4 was measured at only a few scheduled observation times, such as baseline, 2, 6, 12, and 18 months. Because the longitudinal CD4 information is sparse, estimating the full cumulative CD4 history may be unstable or imprecise. Therefore, the current value structure was used as a simpler and more interpretable approach. Future work could compare current value, cumulative effects, weighted cumulative effects, and slope-based association structures to assess whether the main conclusions are sensitive to the way CD4 is linked to mortality risk.
+
+Finally, the results should be interpreted as model-based associations rather than definitive causal conclusions. Although the data come from a clinical trial, the joint model estimates still depend on assumptions about the longitudinal process, the survival process, censoring, and the baseline hazard specification.
+
+Overall, the analysis shows that incorporating longitudinal CD4 measurements provides important information about mortality risk. The joint model supports the conclusion that CD4 is strongly related to survival, while also suggesting that previous opportunistic infection is an important baseline risk factor. The possible treatment difference between didanosine and zalcitabine should be viewed cautiously and may require further study.
+
+
+\newpage 
+
+# References
